@@ -2,6 +2,7 @@ package org.jellyfin.playback.media3.exoplayer
 
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
 data class ExoPlayerOptions(
@@ -13,4 +14,5 @@ data class ExoPlayerOptions(
 	val maxBufferDuration: Duration? = null,
 	val bufferForPlaybackDuration: Duration? = null,
 	val bufferForPlaybackAfterRebufferDuration: Duration? = null,
+	val volumeBoostFlow: StateFlow<Float>? = null,
 )

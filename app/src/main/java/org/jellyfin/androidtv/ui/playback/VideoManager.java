@@ -29,6 +29,7 @@ import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
+import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.HttpDataSource;
@@ -36,6 +37,8 @@ import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.util.EventLogger;
@@ -51,6 +54,7 @@ import org.jellyfin.androidtv.data.compat.StreamInfo;
 import org.jellyfin.androidtv.preference.UserPreferences;
 import org.jellyfin.androidtv.preference.constant.BufferLength;
 import org.jellyfin.androidtv.preference.constant.ZoomMode;
+import org.jellyfin.playback.media3.exoplayer.ExoPlayerAudioPipeline;
 import org.jellyfin.sdk.api.client.ApiClient;
 import org.jellyfin.sdk.model.api.MediaStream;
 import org.jellyfin.sdk.model.api.MediaStreamType;
@@ -87,35 +91,31 @@ public class VideoManager {
     private long mMetaDuration = -1;
     private long lastExoPlayerPosition = -1;
     private boolean nightModeEnabled;
+    private boolean forcePcmDecoding;
+    private boolean isRebuildingPlayer = false;
+    private boolean assDirectPlay;
+    @Nullable
+    private AssSubtitleView mAssSubtitleView;
 
     public boolean isContracted = false;
 
     private final UserPreferences userPreferences = KoinJavaComponent.get(UserPreferences.class);
     private final HttpDataSource.Factory exoPlayerHttpDataSourceFactory = KoinJavaComponent.get(HttpDataSource.Factory.class);
+    private final AudioVolumeBoostManager audioVolumeBoostManager = KoinJavaComponent.get(AudioVolumeBoostManager.class);
+    private final ExoPlayerAudioPipeline audioPipeline = new ExoPlayerAudioPipeline();
 
     public VideoManager(@NonNull Activity activity, @NonNull View view, @NonNull PlaybackOverlayFragmentHelper helper) {
         mActivity = activity;
         _helper = helper;
         nightModeEnabled = userPreferences.get(UserPreferences.Companion.getAudioNightMode());
+        float initialBoostDb = audioVolumeBoostManager.getCurrentBoostDb();
+        audioPipeline.setVolumeBoostDb(initialBoostDb);
+        forcePcmDecoding = initialBoostDb > 0f;
 
-        boolean assDirectPlay = userPreferences.get(UserPreferences.Companion.getAssDirectPlay());
+        assDirectPlay = userPreferences.get(UserPreferences.Companion.getAssDirectPlay());
         AssHandler assHandler = assDirectPlay ? new AssHandler(AssRenderType.OVERLAY_OPEN_GL, new AssHandlerConfig()) : null;
 
         mExoPlayer = configureExoplayerBuilder(activity, assHandler).build();
-
-        if (userPreferences.get(UserPreferences.Companion.getDebuggingEnabled())) {
-            mExoPlayer.addAnalyticsListener(new EventLogger());
-        }
-
-        // Volume normalisation (audio night mode).
-        if (nightModeEnabled) {
-            mExoPlayer.addAnalyticsListener(new AnalyticsListener() {
-                @Override
-                public void onAudioSessionIdChanged(AnalyticsListener.EventTime eventTime, int audioSessionId) {
-                    VideoManagerHelperKt.applyAudioNightmode(audioSessionId);
-                }
-            });
-        }
 
         mExoPlayerView = view.findViewById(R.id.exoPlayerView);
         mExoPlayerView.setPlayer(mExoPlayer);
@@ -135,13 +135,42 @@ public class VideoManager {
 
         if (assHandler != null) {
             assHandler.init(mExoPlayer);
-            mExoPlayerView.getSubtitleView().addView(new AssSubtitleView(mActivity, assHandler));
+            mAssSubtitleView = new AssSubtitleView(mActivity, assHandler);
+            mExoPlayerView.getSubtitleView().addView(mAssSubtitleView);
         }
 
-        mExoPlayer.addListener(new Player.Listener() {
+        attachPlayerListeners(mExoPlayer);
+    }
+
+    private void attachPlayerListeners(@NonNull ExoPlayer player) {
+        if (userPreferences.get(UserPreferences.Companion.getDebuggingEnabled())) {
+            player.addAnalyticsListener(new EventLogger());
+        }
+
+        player.addAnalyticsListener(new AnalyticsListener() {
+            @Override
+            public void onAudioSessionIdChanged(@NonNull AnalyticsListener.EventTime eventTime, int audioSessionId) {
+                audioPipeline.setAudioSessionId(audioSessionId);
+                // Volume normalisation (audio night mode).
+                if (nightModeEnabled) {
+                    VideoManagerHelperKt.applyAudioNightmode(audioSessionId);
+                }
+            }
+
+            @Override
+            public void onAudioTrackInitialized(@NonNull AnalyticsListener.EventTime eventTime, @NonNull AudioSink.AudioTrackConfig audioTrackConfig) {
+                audioPipeline.onAudioTrackInitialized(audioTrackConfig.encoding, audioTrackConfig.offload);
+                if (audioPipeline.getVolumeBoostDb() > 0f && !forcePcmDecoding && audioPipeline.isPassthroughOrOffloadActive()) {
+                    mHandler.post(() -> rebuildPlayerForPcmDecoding());
+                }
+            }
+        });
+
+        player.addListener(new Player.Listener() {
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
                 Timber.e("***** Got error from player");
+                isRebuildingPlayer = false;
                 if (mPlaybackControllerNotifiable != null) mPlaybackControllerNotifiable.onError();
                 stopProgressLoop();
             }
@@ -149,7 +178,11 @@ public class VideoManager {
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
                 if (isPlaying) {
-                    if (mPlaybackControllerNotifiable != null) mPlaybackControllerNotifiable.onPrepared();
+                    if (isRebuildingPlayer) {
+                        isRebuildingPlayer = false;
+                    } else if (mPlaybackControllerNotifiable != null) {
+                        mPlaybackControllerNotifiable.onPrepared();
+                    }
                     startProgressLoop();
                     _helper.setScreensaverLock(true);
                 } else {
@@ -162,6 +195,10 @@ public class VideoManager {
             public void onPlaybackStateChanged(int playbackState) {
                 if (playbackState == Player.STATE_BUFFERING) {
                     Timber.d("Player is buffering");
+                }
+
+                if (playbackState == Player.STATE_READY && isRebuildingPlayer) {
+                    isRebuildingPlayer = false;
                 }
 
                 if (playbackState == Player.STATE_ENDED) {
@@ -216,16 +253,40 @@ public class VideoManager {
      * @param context The associated context
      * @return A configured builder for Exoplayer
      */
+    @SuppressWarnings("deprecation")
     private ExoPlayer.Builder configureExoplayerBuilder(Context context, AssHandler assHandler) {
         ExoPlayer.Builder exoPlayerBuilder = new ExoPlayer.Builder(context);
-        DefaultRenderersFactory defaultRendererFactory = new DefaultRenderersFactory(context);
+        DefaultRenderersFactory defaultRendererFactory = new DefaultRenderersFactory(context) {
+            @NonNull
+            @Override
+            protected AudioSink buildAudioSink(
+                    @NonNull Context ctx,
+                    boolean enableFloatOutput,
+                    boolean enableAudioOutputPlaybackParameters
+            ) {
+                // Media3 1.11 ignores setAudioCapabilities() when the sink builder receives a Context
+                // (it always auto-detects passthrough support). The no-Context builder is the supported
+                // way to force PCM-only audio capabilities, disabling AC3/EAC3/DTS passthrough so the
+                // decoded PCM runs through our volume boost processor.
+                DefaultAudioSink.Builder sinkBuilder = (forcePcmDecoding
+                        ? new DefaultAudioSink.Builder()
+                        : new DefaultAudioSink.Builder(ctx))
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParameters)
+                        .setAudioProcessors(new AudioProcessor[]{ audioPipeline.getAudioProcessor() });
+                return sinkBuilder.build();
+            }
+        };
         defaultRendererFactory.setEnableDecoderFallback(true);
         defaultRendererFactory.setExtensionRendererMode(determineExoPlayerExtensionRendererMode());
 
         DefaultTrackSelector trackSelector = new DefaultTrackSelector(context);
+        int offloadMode = forcePcmDecoding
+                ? TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+                : TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED;
         trackSelector.setParameters(trackSelector.buildUponParameters()
                 .setAudioOffloadPreferences(new TrackSelectionParameters.AudioOffloadPreferences.Builder()
-                        .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+                        .setAudioOffloadMode(offloadMode)
                         .build()
                 )
                 .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
@@ -600,6 +661,80 @@ public class VideoManager {
         mExoPlayer.setPlaybackParameters(new PlaybackParameters(speed));
     }
 
+    public float getVolumeBoostDb() {
+        return audioVolumeBoostManager.getCurrentBoostDb();
+    }
+
+    public void setVolumeBoostDb(float boostDb) {
+        audioVolumeBoostManager.setBoostDb(boostDb);
+        float clamped = audioVolumeBoostManager.getCurrentBoostDb();
+        audioPipeline.setVolumeBoostDb(clamped);
+
+        if (clamped > 0f && !forcePcmDecoding && audioPipeline.isPassthroughOrOffloadActive()) {
+            Timber.i("Passthrough/offload audio active while enabling volume boost; switching to decoded PCM");
+            rebuildPlayerForPcmDecoding();
+        }
+    }
+
+    public boolean isAudioPassthroughOrOffloadActive() {
+        return audioPipeline.isPassthroughOrOffloadActive();
+    }
+
+    public boolean isLoudnessEnhancerActive() {
+        return audioPipeline.isLoudnessEnhancerActive();
+    }
+
+    private void rebuildPlayerForPcmDecoding() {
+        if (mExoPlayer == null || forcePcmDecoding) return;
+
+        MediaItem currentItem = mExoPlayer.getCurrentMediaItem();
+        if (currentItem == null) {
+            forcePcmDecoding = true;
+            return;
+        }
+
+        long positionMs = Math.max(0L, mExoPlayer.getCurrentPosition());
+        boolean playWhenReady = mExoPlayer.getPlayWhenReady();
+        PlaybackParameters playbackParameters = mExoPlayer.getPlaybackParameters();
+        TrackSelectionParameters selectionParams = mExoPlayer.getTrackSelectionParameters().buildUpon()
+                .setAudioOffloadPreferences(new TrackSelectionParameters.AudioOffloadPreferences.Builder()
+                        .setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+                        .build()
+                )
+                .build();
+
+        forcePcmDecoding = true;
+        isRebuildingPlayer = true;
+        stopProgressLoop();
+
+        mExoPlayerView.setPlayer(null);
+        mExoPlayer.release();
+        audioPipeline.release();
+        audioPipeline.setVolumeBoostDb(audioVolumeBoostManager.getCurrentBoostDb());
+
+        if (mAssSubtitleView != null) {
+            mExoPlayerView.getSubtitleView().removeView(mAssSubtitleView);
+            mAssSubtitleView = null;
+        }
+
+        AssHandler assHandler = assDirectPlay ? new AssHandler(AssRenderType.OVERLAY_OPEN_GL, new AssHandlerConfig()) : null;
+        mExoPlayer = configureExoplayerBuilder(mActivity, assHandler).build();
+        mExoPlayerView.setPlayer(mExoPlayer);
+
+        if (assHandler != null) {
+            assHandler.init(mExoPlayer);
+            mAssSubtitleView = new AssSubtitleView(mActivity, assHandler);
+            mExoPlayerView.getSubtitleView().addView(mAssSubtitleView);
+        }
+
+        attachPlayerListeners(mExoPlayer);
+        mExoPlayer.setTrackSelectionParameters(selectionParams);
+        mExoPlayer.setPlaybackParameters(playbackParameters);
+        mExoPlayer.setMediaItem(currentItem, positionMs);
+        mExoPlayer.setPlayWhenReady(playWhenReady);
+        mExoPlayer.prepare();
+    }
+
     public void destroy() {
         mPlaybackControllerNotifiable = null;
         stopPlayback();
@@ -608,6 +743,7 @@ public class VideoManager {
 
     private void releasePlayer() {
         _helper.setScreensaverLock(false);
+        audioPipeline.release();
         if (mExoPlayer != null) {
             mExoPlayerView.setPlayer(null);
             mExoPlayer.release();

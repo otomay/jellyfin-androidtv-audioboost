@@ -134,6 +134,11 @@ class UserPreferences(context: Context) : SharedPreferenceStore(
 		var audioNightMode = enumPreference("audio_night_mode", false)
 
 		/**
+		 * Audio volume amplification in decibels (0 to +20 dB).
+		 */
+		var audioVolumeBoost = floatPreference("audio_volume_boost", 0f)
+
+		/**
 		 * AC3 bitstream device profile override.
 		 */
 		var bitstreamAc3 = enumPreference("bitstream_ac3_mode", BitstreamAudioMode.AUTO)

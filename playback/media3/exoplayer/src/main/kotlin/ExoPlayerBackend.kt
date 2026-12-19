@@ -2,9 +2,12 @@ package org.jellyfin.playback.media3.exoplayer
 
 import android.app.ActivityManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.core.content.getSystemService
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -18,6 +21,9 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.util.EventLogger
@@ -46,6 +52,11 @@ import org.jellyfin.playback.core.ui.PlayerSubtitleView
 import org.jellyfin.playback.core.ui.PlayerSurfaceView
 import org.jellyfin.playback.media3.exoplayer.support.getPlaySupportReport
 import org.jellyfin.playback.media3.exoplayer.support.toFormats
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.launchIn
+import kotlinx.coroutines.flow.onEach
 import timber.log.Timber
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -63,16 +74,41 @@ class ExoPlayerBackend(
 
 	private var currentStream: PlayableMediaStream? = null
 	private var subtitleView: SubtitleView? = null
-	private val audioPipeline = ExoPlayerAudioPipeline()
+	private var surfaceView: PlayerSurfaceView? = null
+	private var timedEvents: List<TimedEvent> = emptyList()
+	private var currentAudioAttributes: AudioAttributes? = null
+	private var rebuildingPlayer = false
+	private val mainHandler = Handler(Looper.getMainLooper())
+	private val audioPipeline = ExoPlayerAudioPipeline().apply {
+		volumeBoostDb = exoPlayerOptions.volumeBoostFlow?.value ?: 0f
+	}
+	private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 	private val audioAttributeState = AudioAttributeState()
 	private val timedEventState = TimedEventState()
 	private var lastKnownDuration: Duration? = null
+	private var exoPlayerRef: ExoPlayer? = null
+
+	private val exoPlayer: ExoPlayer
+		get() = exoPlayerRef ?: createExoPlayer(forcePcmDecoding = audioPipeline.volumeBoostDb > 0f)
+			.also { exoPlayerRef = it }
+
+	init {
+		exoPlayerOptions.volumeBoostFlow
+			?.onEach { boostDb ->
+				audioPipeline.volumeBoostDb = boostDb
+				if (boostDb > 0f && audioPipeline.isPassthroughOrOffloadActive()) {
+					mainHandler.post { rebuildPlayerForPcmDecoding() }
+				}
+			}
+			?.launchIn(scope)
+	}
 
 	private val assHandler by lazy {
 		AssHandler(AssRenderType.OVERLAY_OPEN_GL)
 	}
 
-	private val exoPlayer by lazy {
+	@Suppress("DEPRECATION")
+	private fun createExoPlayer(forcePcmDecoding: Boolean): ExoPlayer {
 		val dataSourceFactory = DefaultDataSource.Factory(
 			context,
 			exoPlayerOptions.baseDataSourceFactory,
@@ -97,7 +133,24 @@ class ExoPlayerBackend(
 			}
 		} else DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
 
-		val renderersFactory = DefaultRenderersFactory(context).apply {
+		val renderersFactory = object : DefaultRenderersFactory(context) {
+			override fun buildAudioSink(
+				context: Context,
+				enableFloatOutput: Boolean,
+				enableAudioOutputPlaybackParameters: Boolean,
+			): AudioSink {
+				// Media3 1.11 ignores setAudioCapabilities() when the sink builder receives a Context
+				// (it always auto-detects passthrough support). The no-Context builder is the supported
+				// way to force PCM-only audio capabilities, disabling AC3/EAC3/DTS passthrough so the
+				// decoded PCM runs through our volume boost processor.
+				val sinkBuilder = if (forcePcmDecoding) DefaultAudioSink.Builder() else DefaultAudioSink.Builder(context)
+				return sinkBuilder
+					.setEnableFloatOutput(enableFloatOutput)
+					.setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParameters)
+					.setAudioProcessors(arrayOf(audioPipeline.audioProcessor))
+					.build()
+			}
+		}.apply {
 			setEnableDecoderFallback(true)
 			setExtensionRendererMode(
 				when (exoPlayerOptions.preferFfmpeg) {
@@ -119,14 +172,19 @@ class ExoPlayerBackend(
 			)
 			.build()
 
-		ExoPlayer.Builder(context)
+		return ExoPlayer.Builder(context)
 			.setLoadControl(loadControl)
 			.setRenderersFactory(renderersFactory)
 			.setTrackSelector(DefaultTrackSelector(context).apply {
 				setParameters(buildUponParameters().apply {
 					setAudioOffloadPreferences(
 						TrackSelectionParameters.AudioOffloadPreferences.DEFAULT.buildUpon().apply {
-							setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED)
+							val offloadMode = if (forcePcmDecoding) {
+								TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED
+							} else {
+								TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_ENABLED
+							}
+							setAudioOffloadMode(offloadMode)
 						}.build()
 					)
 					setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
@@ -137,6 +195,17 @@ class ExoPlayerBackend(
 			.build()
 			.also { player ->
 				player.addListener(PlayerListener())
+				player.addAnalyticsListener(object : AnalyticsListener {
+					override fun onAudioTrackInitialized(
+						eventTime: AnalyticsListener.EventTime,
+						audioTrackConfig: AudioSink.AudioTrackConfig,
+					) {
+						audioPipeline.onAudioTrackInitialized(audioTrackConfig.encoding, audioTrackConfig.offload)
+						if (audioPipeline.volumeBoostDb > 0f && audioPipeline.isPassthroughOrOffloadActive()) {
+							mainHandler.post { rebuildPlayerForPcmDecoding() }
+						}
+					}
+				})
 
 				if (exoPlayerOptions.enableDebugLogging) {
 					player.addAnalyticsListener(EventLogger())
@@ -146,6 +215,51 @@ class ExoPlayerBackend(
 					assHandler.init(player)
 				}
 			}
+	}
+
+	private fun rebuildPlayerForPcmDecoding() {
+		if (rebuildingPlayer || audioPipeline.volumeBoostDb <= 0f || !audioPipeline.isPassthroughOrOffloadActive()) return
+
+		Timber.i("Passthrough/offload audio active while enabling volume boost; switching to decoded PCM")
+		rebuildingPlayer = true
+
+		val oldPlayer = exoPlayer
+		val mediaItems = (0 until oldPlayer.mediaItemCount).map(oldPlayer::getMediaItemAt)
+		val currentIndex = oldPlayer.currentMediaItemIndex
+		val positionMs = oldPlayer.currentPosition.coerceAtLeast(0L)
+		val playWhenReady = oldPlayer.playWhenReady
+		val playbackParameters = oldPlayer.playbackParameters
+		val scrubbingMode = oldPlayer.isScrubbingModeEnabled
+		val selectionParameters = oldPlayer.trackSelectionParameters.buildUpon()
+			.setAudioOffloadPreferences(
+				TrackSelectionParameters.AudioOffloadPreferences.DEFAULT.buildUpon()
+					.setAudioOffloadMode(TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED)
+					.build()
+			)
+			.build()
+
+		timedEventState.setTimedEvents(oldPlayer, emptyList())
+		oldPlayer.release()
+		audioPipeline.release()
+		audioPipeline.volumeBoostDb = exoPlayerOptions.volumeBoostFlow?.value ?: audioPipeline.volumeBoostDb
+
+		val newPlayer = createExoPlayer(forcePcmDecoding = true)
+		exoPlayerRef = newPlayer
+		newPlayer.setVideoSurfaceView(surfaceView?.surface)
+		currentAudioAttributes?.let { newPlayer.setAudioAttributes(it, true) }
+		newPlayer.trackSelectionParameters = selectionParameters
+		newPlayer.playbackParameters = playbackParameters
+		newPlayer.isScrubbingModeEnabled = scrubbingMode
+
+		if (mediaItems.isNotEmpty()) {
+			newPlayer.addMediaItems(mediaItems)
+			newPlayer.seekTo(currentIndex.coerceIn(0, mediaItems.lastIndex), positionMs)
+		}
+		newPlayer.playWhenReady = playWhenReady
+		newPlayer.prepare()
+		if (timedEvents.isNotEmpty()) timedEventState.setTimedEvents(newPlayer, timedEvents)
+
+		rebuildingPlayer = false
 	}
 
 	inner class PlayerListener : Player.Listener {
@@ -208,6 +322,7 @@ class ExoPlayerBackend(
 	): PlaySupportReport = exoPlayer.getPlaySupportReport(stream.toFormats())
 
 	override fun setSurfaceView(surfaceView: PlayerSurfaceView?) {
+		this.surfaceView = surfaceView
 		exoPlayer.setVideoSurfaceView(surfaceView?.surface)
 	}
 
@@ -285,6 +400,7 @@ class ExoPlayerBackend(
 				setUsage(C.USAGE_MEDIA)
 			},
 			onChange = { audioAttributes ->
+				currentAudioAttributes = audioAttributes
 				exoPlayer.setAudioAttributes(audioAttributes, true)
 			}
 		)
@@ -336,10 +452,12 @@ class ExoPlayerBackend(
 	)
 
 	override fun setTimedEvents(timedEvents: List<TimedEvent>) {
+		this.timedEvents = timedEvents
 		timedEventState.setTimedEvents(exoPlayer, timedEvents)
 	}
 
 	private fun reportPlayState(state: PlayState) {
+		if (rebuildingPlayer) return
 		val entry = exoPlayer.currentMediaItem?.localConfiguration?.tag as? QueueEntry
 		val stream = entry?.mediaStream
 		val position = stream?.let { exoPlayer.currentPosition.milliseconds }

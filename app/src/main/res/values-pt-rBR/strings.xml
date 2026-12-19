@@ -707,4 +707,14 @@
     <string name="photo_player">Reprodutor de fotos</string>
     <string name="photo_display_duration">Duração da visualização da foto</string>
     <string name="photo_display_duration_description">Quanto tempo esperar antes de mostrar a próxima foto</string>
+    <string name="lbl_volume_amplification">Amplificação de volume</string>
+    <string name="desc_volume_amplification">Aumenta o ganho de áudio durante a reprodução (0 a +20 dB)</string>
+    <string name="lbl_volume_boost_reset">Redefinir (0 dB)</string>
+    <string name="volume_boost_db_positive">+%1$d dB</string>
+    <string name="volume_boost_db_zero">0 dB</string>
+    <string name="volume_boost_min_db">0 dB</string>
+    <string name="volume_boost_max_db">+20 dB</string>
+    <string name="volume_boost_hint">◀ ▶ Ajustar  •  OK / Voltar para fechar</string>
+    <string name="volume_boost_status_pcm">Saída: PCM decodificado</string>
+    <string name="volume_boost_status_passthrough">Saída: Passthrough (decodifica para PCM acima de 0 dB)</string>
 </resources>
