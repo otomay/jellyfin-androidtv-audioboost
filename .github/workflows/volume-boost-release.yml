@@ -1,4 +1,5 @@
 name: Audio Boost Release
+# Build and publish the fork's signed APK for every upstream Jellyfin Android TV release.
 
 on:
   schedule:
