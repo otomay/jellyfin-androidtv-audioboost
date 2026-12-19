@@ -1,0 +1,253 @@
+name: Audio Boost Release
+
+on:
+  schedule:
+    # Check for a new upstream release every day at 10:15 UTC (07:15 America/Sao_Paulo).
+    - cron: '15 10 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Upstream release tag to build (e.g. v0.20.2). Leave empty for the latest upstream release.'
+        required: false
+        default: ''
+      force:
+        description: 'Rebuild and replace the fork release if it already exists for this tag.'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: audio-boost-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  BOOST_BRANCH: volume-boost
+
+jobs:
+  release:
+    name: Build and publish Audio Boost release
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve target upstream release
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh api repos/jellyfin/jellyfin-androidtv/releases/latest --jq .tag_name)"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "::error::Invalid release tag: $TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          SHOULD_BUILD=true
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "${FORCE:-false}" = "true" ]; then
+              echo "Release $TAG exists; deleting it because force=true"
+              gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+            else
+              echo "Release $TAG already exists in $GITHUB_REPOSITORY; nothing to do."
+              SHOULD_BUILD=false
+            fi
+          fi
+          if [ "$SHOULD_BUILD" = "true" ]; then
+            gh api "repos/jellyfin/jellyfin-androidtv/releases/tags/$TAG" >/dev/null
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "should_build=$SHOULD_BUILD"
+          } >> "$GITHUB_OUTPUT"
+          echo "Target: $TAG (version $VERSION, build=$SHOULD_BUILD)"
+
+      - name: Checkout fork branch
+        if: steps.target.outputs.should_build == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BOOST_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Rebase Audio Boost commits onto upstream release
+        if: steps.target.outputs.should_build == 'true'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/jellyfin/jellyfin-androidtv.git
+          git fetch --no-tags upstream "+refs/tags/${TAG}:refs/upstream-tags/${TAG}"
+          UPSTREAM_SHA="$(git rev-parse "refs/upstream-tags/${TAG}^{commit}")"
+          echo "Upstream $TAG = $UPSTREAM_SHA"
+
+          OLD_BASE="$(git merge-base HEAD "$UPSTREAM_SHA")"
+          echo "Merge base with fork = $OLD_BASE"
+
+          if [ "$OLD_BASE" != "$UPSTREAM_SHA" ]; then
+            mapfile -t FORK_COMMITS < <(git log --reverse --format='%H %s' "${OLD_BASE}..HEAD")
+            KEPT=()
+            for line in "${FORK_COMMITS[@]}"; do
+              sha="${line%% *}"
+              subject="${line#* }"
+              case "$subject" in
+                "[volume-boost-readme]"*)
+                  echo "Dropping generated README commit $sha (re-injected from template below)"
+                  continue
+                  ;;
+              esac
+              KEPT+=("$sha")
+            done
+            if [ "${#KEPT[@]}" -eq 0 ]; then
+              echo "::error::No Audio Boost commits found between $OLD_BASE and HEAD"
+              exit 1
+            fi
+            echo "Rebasing ${#KEPT[@]} fork commit(s) onto $TAG"
+            git reset --hard "$UPSTREAM_SHA"
+            for sha in "${KEPT[@]}"; do
+              echo "Cherry-picking $sha"
+              git cherry-pick "$sha"
+            done
+            echo "BRANCH_REWRITTEN=true" >> "$GITHUB_ENV"
+          else
+            echo "Fork branch is already based on $TAG"
+          fi
+
+      - name: Inject Audio Boost README header
+        if: steps.target.outputs.should_build == 'true'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          readme = Path("README.md")
+          template = Path(".github/audio-boost/README-header.md").read_text(encoding="utf-8").strip()
+          text = readme.read_text(encoding="utf-8")
+          pattern = re.compile(r"<!-- AUDIO-BOOST-README:START -->.*?<!-- AUDIO-BOOST-README:END -->\n?", re.S)
+          text = pattern.sub("", text).lstrip("\n")
+          new_text = template + "\n\n" + text
+          if new_text != readme.read_text(encoding="utf-8"):
+              readme.write_text(new_text, encoding="utf-8")
+              print("README header injected/updated")
+          else:
+              print("README header already up to date")
+          PY
+          if ! git diff --quiet -- README.md; then
+            git add README.md
+            git commit -m "[volume-boost-readme] Update fork notice"
+            echo "BRANCH_REWRITTEN=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Push rebased branch and release tag
+        if: steps.target.outputs.should_build == 'true'
+        env:
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${BRANCH_REWRITTEN:-false}" = "true" ]; then
+            git push --force origin "HEAD:refs/heads/${BOOST_BRANCH}"
+          fi
+          git tag -f "$TAG" HEAD
+          git push --force origin "refs/tags/${TAG}"
+
+      - name: Setup Java
+        if: steps.target.outputs.should_build == 'true'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version-file: .tools-versions
+
+      - name: Setup Gradle
+        if: steps.target.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+
+      - name: Decode signing keystore
+        if: steps.target.outputs.should_build == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Missing KEYSTORE secret"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$GITHUB_WORKSPACE/keystore.jks"
+          chmod 600 "$GITHUB_WORKSPACE/keystore.jks"
+
+      - name: Run tests and build signed release APK
+        if: steps.target.outputs.should_build == 'true'
+        env:
+          JELLYFIN_VERSION: ${{ steps.target.outputs.version }}
+          KEYSTORE_FILE: ${{ github.workspace }}/keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew :playback:media3:exoplayer:testDebugUnitTest :app:testDebugUnitTest :app:assembleRelease --console=plain --stacktrace
+
+      - name: Publish GitHub release
+        if: steps.target.outputs.should_build == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.target.outputs.tag }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/jellyfin-androidtv-v${VERSION}-release.apk"
+          test -f "$APK"
+          ASSET="jellyfin-androidtv-${TAG}-volume-boost.apk"
+          cp "$APK" "$ASSET"
+          cat > release-notes.md <<EOF
+          Fork pessoal **jellyfin-androidtv-audioboost** baseado no release oficial **${TAG}**.
+
+          Adiciona amplificação de volume de **0 a +20 dB** no player de vídeo (filmes e séries), persistida entre episódios e reinícios. Em 0 dB o comportamento original é mantido; com boost > 0 o áudio é decodificado localmente para PCM e amplificado.
+
+          - Upstream release: https://github.com/jellyfin/jellyfin-androidtv/releases/tag/${TAG}
+          - Atualização automática: Obtainium apontando para https://github.com/${GITHUB_REPOSITORY}
+          - Assinatura diferente do app oficial: desinstale o Jellyfin oficial antes da primeira instalação.
+          - APK: ${ASSET} (versionName ${VERSION})
+          EOF
+          gh release create "$TAG" "$ASSET" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Jellyfin Android TV ${TAG} — Audio Boost" \
+            --notes-file release-notes.md \
+            --latest
+
+  notify-failure:
+    name: Notify failure
+    needs: release
+    if: failure()
+    runs-on: ubuntu-26.04
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: Open issue if Audio Boost sync failed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh label create audio-boost-sync --repo "$GITHUB_REPOSITORY" --color B60205 --description "Audio Boost release automation" >/dev/null 2>&1 || true
+          EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label audio-boost-sync --json number --jq '.[0].number // empty')"
+          if [ -n "$EXISTING" ]; then
+            echo "Open issue already exists: #$EXISTING"
+            exit 0
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "Falha na automação do Audio Boost ($(date -u +%F))" \
+            --label audio-boost-sync \
+            --body "O workflow de release do Audio Boost falhou. Pode ser conflito ao reaplicar as alterações do fork sobre uma nova release upstream, falta de secret ou erro de build. Veja os logs: $RUN_URL"
