@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -30,6 +31,7 @@ import org.jellyfin.androidtv.ui.base.list.ListControl
 import org.jellyfin.androidtv.ui.base.list.ListSection
 import org.jellyfin.androidtv.ui.navigation.LocalRouter
 import org.jellyfin.androidtv.ui.navigation.focus.focusKey
+import org.jellyfin.androidtv.ui.playback.AudioVolumeBoostManager
 import org.jellyfin.androidtv.ui.settings.Routes
 import org.jellyfin.androidtv.ui.settings.compat.rememberPreference
 import org.jellyfin.androidtv.ui.settings.composable.SettingsAsyncActionListButton
@@ -39,6 +41,7 @@ import org.jellyfin.design.Tokens
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.extensions.clientLogApi
 import org.jellyfin.sdk.model.ServerVersion
+import org.jellyfin.playback.media3.exoplayer.ExoPlayerAudioPipeline
 import org.koin.compose.koinInject
 import java.text.DecimalFormat
 import kotlin.math.roundToInt
@@ -286,6 +289,51 @@ fun SettingsPlaybackAdvancedScreen() {
 				onClick = { audioNightMode = !audioNightMode },
 				modifier = Modifier.focusKey("audio_night_mode")
 			)
+		}
+
+		item {
+			val audioVolumeBoostManager = koinInject<AudioVolumeBoostManager>()
+			val audioVolumeBoost by audioVolumeBoostManager.boostDb.collectAsState()
+			val boostDbInt = audioVolumeBoost.roundToInt()
+			val interactionSource = remember { MutableInteractionSource() }
+
+			ListControl(
+				headingContent = { Text(stringResource(R.string.lbl_volume_amplification)) },
+				captionContent = { Text(stringResource(R.string.desc_volume_amplification)) },
+				interactionSource = interactionSource,
+				modifier = Modifier.focusKey("audio_volume_boost")
+			) {
+				Row(
+					verticalAlignment = Alignment.CenterVertically,
+				) {
+					RangeControl(
+						modifier = Modifier
+							.height(4.dp)
+							.weight(1f),
+						interactionSource = interactionSource,
+						min = ExoPlayerAudioPipeline.MIN_VOLUME_BOOST_DB,
+						max = ExoPlayerAudioPipeline.MAX_VOLUME_BOOST_DB,
+						stepForward = 1f,
+						value = audioVolumeBoost,
+						onValueChange = { audioVolumeBoostManager.setBoostDb(it.roundToInt().toFloat()) }
+					)
+
+					Spacer(Modifier.width(Tokens.Space.spaceSm))
+
+					Box(
+						modifier = Modifier.sizeIn(minWidth = 56.dp),
+						contentAlignment = Alignment.CenterEnd
+					) {
+						Text(
+							text = if (boostDbInt > 0) {
+								stringResource(R.string.volume_boost_db_positive, boostDbInt)
+							} else {
+								stringResource(R.string.volume_boost_db_zero)
+							}
+						)
+					}
+				}
+			}
 		}
 
 		item {

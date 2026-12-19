@@ -186,6 +186,25 @@ public class PlaybackController implements PlaybackControllerNotifiable {
         }
     }
 
+    public float getVolumeBoostDb() {
+        if (hasInitializedVideoManager()) {
+            return mVideoManager.getVolumeBoostDb();
+        }
+        return KoinJavaComponent.<AudioVolumeBoostManager>get(AudioVolumeBoostManager.class).getCurrentBoostDb();
+    }
+
+    public void setVolumeBoostDb(float boostDb) {
+        if (hasInitializedVideoManager()) {
+            mVideoManager.setVolumeBoostDb(boostDb);
+        } else {
+            KoinJavaComponent.<AudioVolumeBoostManager>get(AudioVolumeBoostManager.class).setBoostDb(boostDb);
+        }
+    }
+
+    public boolean isAudioPassthroughOrOffloadActive() {
+        return hasInitializedVideoManager() && mVideoManager.isAudioPassthroughOrOffloadActive();
+    }
+
     public BaseItemDto getCurrentlyPlayingItem() {
         return mItems.size() > mCurrentIndex ? mItems.get(mCurrentIndex) : null;
     }

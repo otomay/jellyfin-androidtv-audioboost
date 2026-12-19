@@ -69,6 +69,8 @@ fun VideoPlayerControls(
 
 			Spacer(Modifier.weight(1f))
 
+			VolumeBoostButton()
+
 			PlaybackInfoButton(onClick = onPlaybackInfoClick)
 
 			MoreOptionsButton {

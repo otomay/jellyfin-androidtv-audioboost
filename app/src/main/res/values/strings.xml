@@ -699,4 +699,14 @@
     <string name="truehd">TrueHD</string>
     <string name="eac3_atmos">DD+ Atmos</string>
     <string name="truehd_atmos">TrueHD Atmos</string>
+    <string name="lbl_volume_amplification">Volume amplification</string>
+    <string name="desc_volume_amplification">Boost audio gain during playback (0 to +20 dB)</string>
+    <string name="lbl_volume_boost_reset">Reset (0 dB)</string>
+    <string name="volume_boost_db_positive">+%1$d dB</string>
+    <string name="volume_boost_db_zero">0 dB</string>
+    <string name="volume_boost_min_db">0 dB</string>
+    <string name="volume_boost_max_db">+20 dB</string>
+    <string name="volume_boost_hint">◀ ▶ Adjust  •  OK / Back to close</string>
+    <string name="volume_boost_status_pcm">Output: Decoded PCM</string>
+    <string name="volume_boost_status_passthrough">Output: Passthrough (auto-decodes to PCM above 0 dB)</string>
 </resources>
