@@ -1,14 +1,16 @@
 <!-- AUDIO-BOOST-README:START -->
 > [!IMPORTANT]
-> **O que é este repositório?** Este é um fork pessoal do [Jellyfin for Android TV](https://github.com/jellyfin/jellyfin-androidtv) com **Audio Boost**: um controle de amplificação de volume de **0 a +20 dB** durante a reprodução de filmes e séries, persistido entre episódios e reinícios do app.
+> **What is this repository?** This is a personal fork of [Jellyfin for Android TV](https://github.com/jellyfin/jellyfin-androidtv) with **Audio Boost**: a **0 to +20 dB** volume amplification control during movie and series playback that persists across episodes and app restarts.
 >
-> **Como usar:** durante o vídeo, abra os controles e selecione o ícone de alto-falante com “+”; o ajuste também fica em **Configurações → Reprodução → Avançado**. Em **0 dB** o comportamento original é mantido; acima disso o áudio é decodificado localmente para PCM e amplificado (passthrough Dolby/Atmos fica suspenso enquanto o boost estiver ativo).
+> **How to use:** while a video is playing, open the player controls and select the speaker-with-plus icon; the slider is also available in **Settings → Playback → Advanced**. At **0 dB** the original behavior is kept; above that, audio is decoded locally to PCM and amplified (Dolby/Atmos passthrough is suspended while boost is active).
 >
-> **Atualizações:** a cada release oficial, uma automação ([`.github/workflows/volume-boost-release.yml`](.github/workflows/volume-boost-release.yml)) reaplica as alterações do fork sobre a nova versão e publica um APK assinado em [Releases](https://github.com/otomay/jellyfin-androidtv-audioboost/releases). Para instalar/atualizar automaticamente, use o [Obtainium](https://github.com/ImranR98/Obtainium) com a URL `https://github.com/otomay/jellyfin-androidtv-audioboost`.
+> **Updates:** for every upstream release, a GitHub Actions workflow ([`.github/workflows/volume-boost-release.yml`](.github/workflows/volume-boost-release.yml)) reapplies this fork's changes on top of the new version and publishes a signed APK under [Releases](https://github.com/otomay/jellyfin-androidtv-audioboost/releases). To install/update automatically, use [Obtainium](https://github.com/ImranR98/Obtainium) with the URL `https://github.com/otomay/jellyfin-androidtv-audioboost`.
 >
-> **Assinatura:** o APK usa uma chave própria deste fork, diferente do app oficial. Se você já tem o Jellyfin oficial instalado, desinstale-o antes de instalar a primeira vez.
+> **Signing:** the APK is signed with a key unique to this fork, different from the official app. If you already have the official Jellyfin app installed, uninstall it before installing this fork for the first time.
 >
-> **Aviso:** este fork não é afiliado nem endossado pelo projeto Jellyfin.
+> **Disclaimer:** this fork is not affiliated with or endorsed by the Jellyfin project.
+
+![Jellyfin Android TV player with the Audio Boost popup open](docs/audio-boost/player-popup.jpg)
 
 ---
 <!-- AUDIO-BOOST-README:END -->
